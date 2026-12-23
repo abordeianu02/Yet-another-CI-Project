@@ -31,6 +31,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Repo  = 'abordeianu02/Yet-another-CI-Project'
 $Files = @('pre-push', 'commit-msg', 'VersionCheck.java', 'bump-version.cmd', 'setup-hooks.cmd')
+$OptionalFiles = @('tag-deployment.cmd')
 $Branches = @($Branches | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function Write-Text([string]$Path, [string]$Text, [switch]$Lf) {
@@ -46,7 +47,7 @@ $hooks = Join-Path $root '.githooks'
 
 # --- uninstall ---------------------------------------------------------------
 if ($Uninstall) {
-    foreach ($f in $Files) { Remove-Item (Join-Path $hooks $f) -ErrorAction SilentlyContinue }
+    foreach ($f in ($Files + $OptionalFiles)) { Remove-Item (Join-Path $hooks $f) -ErrorAction SilentlyContinue }
     if ((& git config --local core.hooksPath) -eq '.githooks') { & git config --local --unset core.hooksPath }
     Write-Host 'Removed hook files and unset core.hooksPath.'
     Write-Host '(.githooks\release-branches and the .gitattributes rules were left in place.)'
@@ -138,7 +139,11 @@ try {
 
     # --- install files -------------------------------------------------------
     New-Item -ItemType Directory -Force -Path $hooks | Out-Null
-    foreach ($f in $Files) { Copy-Item (Join-Path $srcHooks $f) (Join-Path $hooks $f) -Force }
+    foreach ($f in ($Files + $OptionalFiles)) {
+        $sourceFile = Join-Path $srcHooks $f
+        if (Test-Path $sourceFile) { Copy-Item $sourceFile (Join-Path $hooks $f) -Force }
+        else { Write-Warning "This release does not include $f; an existing copy may not work with it." }
+    }
 
     # Shell hooks must have LF endings, whatever the package was built with.
     Write-Text $existing (Get-Content $existing -Raw) -Lf

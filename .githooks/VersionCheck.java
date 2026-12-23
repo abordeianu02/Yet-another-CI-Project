@@ -20,6 +20,7 @@ import org.w3c.dom.Node;
  *
  *   java VersionCheck.java check <localSha> <remoteSha> <branch> <remoteName>
  *   java VersionCheck.java bump
+ *   java VersionCheck.java deploy
  *
  * Only the root pom.xml's own <version> is considered. Fails closed: any state
  * it cannot evaluate blocks the push with an explanation.
@@ -36,13 +37,18 @@ public class VersionCheck {
             root = new File(run(null, false, "rev-parse", "--show-toplevel").out().trim());
             if (a.length == 5 && a[0].equals("check")) System.exit(check(a[1], a[2], a[3], a[4]));
             if (a.length == 1 && a[0].equals("bump")) System.exit(bump());
-            System.err.println("usage: VersionCheck.java check <localSha> <remoteSha> <branch> <remote> | bump");
+            if (a.length == 1 && a[0].equals("deploy")) System.exit(deploy());
+            System.err.println("usage: VersionCheck.java check <localSha> <remoteSha> <branch> <remote> | bump | deploy");
             System.exit(2);
         } catch (Block b) {
             System.err.println(b.getMessage());
             System.exit(1);
         } catch (Exception e) {
-            System.err.println("version check failed unexpectedly (push blocked): " + e);
+            if (a.length == 1 && a[0].equals("deploy")) {
+                System.err.println("deploy: failed unexpectedly: %s".formatted(e));
+            } else {
+                System.err.println("version check failed unexpectedly (push blocked): " + e);
+            }
             System.exit(1);
         }
     }
@@ -58,7 +64,8 @@ public class VersionCheck {
         String baseLabel;
 
         if (remoteSha.matches("0+")) {
-            Result d = run(null, false, "describe", "--tags", "--abbrev=0", localSha);
+            Result d = run(null, false, "describe", "--tags", "--abbrev=0",
+                    "--exclude=*_STG_*", "--exclude=*_PROD_*", localSha);
             if (d.code() != 0) {
                 throw new Block(head + "'" + branch + "' does not exist on the remote and no tag is reachable from\n"
                         + "  the pushed commit, so there is no baseline version. Tag the last release, or push once with --no-verify.");
@@ -238,6 +245,118 @@ public class VersionCheck {
             }
         }
         throw new Block("bump-version: could not locate <version>" + oldV + "</version> in pom.xml to edit. Nothing changed.");
+    }
+
+    // --------------------------------------------------------------- deploy
+
+    static int deploy() throws Exception {
+        Result listed = run(null, true, "tag", "--list");
+        if (listed.code() != 0) throw new Block("deploy: could not list tags:\n%s".formatted(listed.out()));
+        String latest = null;
+        String equal = null;
+        Version latestVersion = null;
+        for (String tag : listed.out().split("\\R")) {
+            Version version = Version.parse(tag);
+            if (version == null) continue;
+            int order = latestVersion == null ? 1 : version.compareTo(latestVersion);
+            if (order > 0) {
+                latest = tag;
+                latestVersion = version;
+                equal = null;
+            } else if (order == 0) {
+                equal = tag;
+            }
+        }
+        if (latest == null) throw new Block("deploy: no local version tag found. Fetch the release tags first.");
+        if (equal != null) {
+            throw new Block("deploy: version tags '%s' and '%s' have equal precedence.".formatted(latest, equal));
+        }
+
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
+        System.out.printf("Latest local version: %s%n", latest);
+        System.out.print("Client shortcode (empty = abort): ");
+        String client = in.readLine();
+        if (client == null || client.isBlank()) return aborted();
+        client = client.trim();
+        String stg = "%s_STG_%s".formatted(client, latest);
+        String prod = "%s_PROD_%s".formatted(client, latest);
+        if (run(null, false, "check-ref-format", "refs/tags/%s".formatted(stg)).code() != 0
+                || run(null, false, "check-ref-format", "refs/tags/%s".formatted(prod)).code() != 0) {
+            throw new Block("deploy: invalid client shortcode; it must form a valid Git tag.");
+        }
+        List<String> tags = new ArrayList<>();
+        if (yes(in, "Was staging deployed? [y/N] ")) tags.add(stg);
+        if (yes(in, "Was production deployed? [y/N] ")) tags.add(prod);
+        if (tags.isEmpty()) throw new Block("deploy: no environments selected. Nothing changed.");
+
+        System.out.printf("Commit hash (empty = version tag %s): ", latest);
+        String selected = in.readLine();
+        if (selected == null) return aborted();
+        selected = selected.trim();
+        if (selected.isEmpty()) selected = "refs/tags/%s".formatted(latest);
+        else if (!selected.matches("[0-9a-fA-F]{4,64}")) {
+            throw new Block("deploy: enter a commit hash, not a branch or tag.");
+        }
+        Result commit = run(null, true, "rev-parse", "--verify", "--end-of-options", "%s^{commit}".formatted(selected));
+        if (commit.code() != 0) throw new Block("deploy: invalid or ambiguous commit:\n%s".formatted(commit.out()));
+        String sha = commit.out().trim();
+        for (String tag : tags) {
+            if (run(null, false, "show-ref", "--verify", "--quiet", "refs/tags/%s".formatted(tag)).code() == 0) {
+                throw new Block("deploy: tag '%s' already exists. Nothing changed.".formatted(tag));
+            }
+        }
+        Result subject = run(null, true, "show", "-s", "--format=%s", sha);
+        if (subject.code() != 0) throw new Block("deploy: could not read commit:\n%s".formatted(subject.out()));
+        System.out.printf("Create local lightweight tags: %s%nCommit: %s %s%n",
+                String.join(", ", tags), sha, subject.out().trim());
+        if (!yes(in, "Create these tags? [y/N] ")) return aborted();
+
+        Process process = new ProcessBuilder("git", "update-ref", "--stdin")
+                .directory(root).redirectErrorStream(true).start();
+        StringBuilder commands = new StringBuilder("start\n");
+        for (String tag : tags) commands.append("create refs/tags/%s %s\n".formatted(tag, sha));
+        commands.append("prepare\ncommit\n");
+        try (var input = process.getOutputStream()) {
+            input.write(commands.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        if (process.waitFor() != 0) throw new Block("deploy: could not create tags:\n%s".formatted(output));
+        System.out.println("Deployment tags created locally.");
+
+        if (!yes(in, "Push these tags now? [y/N] ")) return 0;
+        System.out.print("Remote [origin]: ");
+        String remote = in.readLine();
+        if (remote == null) {
+            System.out.println("Tags remain local.");
+            return 0;
+        }
+        remote = remote.isBlank() ? "origin" : remote.trim();
+        Result remotes = run(null, true, "remote");
+        if (remotes.code() != 0 || !List.of(remotes.out().split("\\R")).contains(remote)) {
+            throw new Block("deploy: remote '%s' not found. Tags remain local.".formatted(remote));
+        }
+        List<String> args = new ArrayList<>(List.of("push", "--atomic", "--no-follow-tags", remote));
+        for (String tag : tags) args.add("refs/tags/%s:refs/tags/%s".formatted(tag, tag));
+        Result pushed = run(null, true, args.toArray(String[]::new));
+        if (pushed.code() != 0) throw new Block("deploy: push failed; tags remain local:\n%s".formatted(pushed.out()));
+        System.out.printf("Pushed deployment tags to %s.%n", remote);
+        return 0;
+    }
+
+    static boolean yes(BufferedReader in, String prompt) throws Exception {
+        while (true) {
+            System.out.print(prompt);
+            String answer = in.readLine();
+            if (answer == null || answer.isBlank() || answer.trim().equalsIgnoreCase("n")
+                    || answer.trim().equalsIgnoreCase("no")) return false;
+            if (answer.trim().equalsIgnoreCase("y") || answer.trim().equalsIgnoreCase("yes")) return true;
+            System.out.println("Please answer yes or no.");
+        }
+    }
+
+    static int aborted() {
+        System.out.println("Aborted. Nothing changed.");
+        return 1;
     }
 
     // ------------------------------------------------------------- helpers
